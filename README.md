@@ -5,7 +5,7 @@
 [![Node.js](https://img.shields.io/node/v/fetch-retrier?style=flat-square)](https://www.npmjs.com/package/fetch-retrier)
 [![build](https://img.shields.io/github/actions/workflow/status/gammarers-labs/fetch-retrier/build.yml?label=build&style=flat-square)](https://github.com/gammarers-labs/fetch-retrier/actions/workflows/build.yml)
 
-A lightweight wrapper around `fetch` that adds **retries**, **per-attempt timeout**, **Retry-After** support, **full jitter** backoff, and **option validation**. Pass standard `RequestInit` options (`method`, `body`, `credentials`, and more) for POST/PUT APIs and other HTTP calls that may be rate-limited or temporarily unavailable.
+A lightweight wrapper around `fetch` that adds **retries**, **per-attempt timeout**, **Retry-After** support, **full jitter** backoff, and **option validation**. Pass standard `RequestInit` options (`method`, `body`, `credentials`, and more). Idempotent methods retry by default. POST, PATCH, and other non-idempotent methods retry only when opted in.
 
 ## Features
 
@@ -17,20 +17,23 @@ A lightweight wrapper around `fetch` that adds **retries**, **per-attempt timeou
 - **RequestInit forwarding** – Pass `method`, `body`, `credentials`, `redirect`, and other `fetch` options via `init` on every attempt.
 - **Header shorthand** – Optional top-level `headers` override `init.headers` when both are set.
 - **Default retry policy** – Retries transient HTTP statuses (408, 425, 429, 500, 502, 503, 504) via `defaultShouldRetry` and `DEFAULT_RETRYABLE_HTTP_STATUSES`.
+- **Idempotent methods by default** – GET, HEAD, OPTIONS, PUT, DELETE, and TRACE retry (an omitted method is GET). POST, PATCH, and other non-idempotent methods retry only when `nonIdempotentRetry` is `NonIdempotentRetry.ALLOW`.
 - **Extensible retry predicate** – Compose `defaultShouldRetry` with custom `shouldRetry` logic (receives response body text).
 - **External cancellation** – Pass an `AbortSignal` to cancel in-flight requests and backoff waits.
-- **Typed errors** – Errors created by this package extend abstract `FetchRetrierError`. Subclasses include `FetchRetrierHttpError` (with `status` and `body`), `FetchRetrierNetworkError`, `FetchRetrierAbortError`, `FetchRetrierAlreadyAbortedError`, and `FetchRetrierInvalidOptionsError`. Any other exception is rethrown as-is.
+- **Typed errors** – Errors created by this package extend abstract `FetchRetrierError`. Subclasses include `FetchRetrierHttpError` (with `status` and `body`), `FetchRetrierNetworkError`, `FetchRetrierAbortError`, `FetchRetrierAlreadyAbortedError`, `FetchRetrierBodyNotReusableError`, and `FetchRetrierInvalidOptionsError`. Any other exception is rethrown as-is.
 - **TypeScript** – Exported types including `RequestOptions`, `FetchInitOptions`, and `ParseRetryAfterOptions`.
 
 ## How it works
 
-Options are validated, then each attempt sends the same URL and `init`/`headers` with an internal timeout. If `response.ok` is true, that response is returned. Otherwise `shouldRetry` decides whether to wait and try again. HTTP retries prefer a valid `Retry-After` header; abort and network retries use full jitter. After the last attempt, a subclass of `FetchRetrierError` is thrown. An exception that is neither an abort nor a network `TypeError` is rethrown immediately.
+Options are validated, then each attempt sends the same URL and `init`/`headers` with an internal timeout. If `response.ok` is true, that response is returned. Otherwise `shouldRetry` decides whether to wait and try again. Another attempt is sent only when retries remain, the method may be retried, and `init.body` can be sent again. Idempotent methods retry by default. Any method retries when `nonIdempotentRetry` is `NonIdempotentRetry.ALLOW`. HTTP retries prefer a valid `Retry-After` header; abort and network retries use full jitter. After the last attempt, a subclass of `FetchRetrierError` is thrown. An exception that is neither an abort nor a network `TypeError` is rethrown immediately.
 
 - **Success** – If `response.ok` is true, the response is returned immediately.
 - **Package errors** – Failures from this package extend abstract `FetchRetrierError`. Catch the base, or a subclass for a specific case. Construct a subclass.
 - **Invalid options** – If `retries`, `timeoutMs`, `baseBackoffMs`, or a set `maxBackoffMs` or `maxRetryAfterMs` is not a finite integer in range (`retries >= 1`, `timeoutMs > 0`, backoff and Retry-After ceilings `>= 0`), `FetchRetrierInvalidOptionsError` is thrown before any request is made. `NaN`, `Infinity`, and decimals are rejected. This is not a `TypeError`.
 - **Retriable failure** – If the response is not OK and `shouldRetry(response, body)` returns true, the client waits and retries until `retries` is exhausted. Wait prefers a valid `Retry-After` header (delta-seconds or HTTP-date); otherwise uses full jitter. When `maxRetryAfterMs` is set, a longer finite `Retry-After` is clipped to that ceiling. On the last attempt, `FetchRetrierHttpError` is thrown (includes `status` and `body`).
 - **Non-retriable failure** – If `shouldRetry` returns false, `FetchRetrierHttpError` is thrown immediately with `status` and `body` (e.g. `Non-retriable HTTP error: 404`).
+- **Non-idempotent method** – POST, PATCH, and any other non-idempotent method are not sent again after a retriable HTTP status, a per-attempt timeout, or a network error unless `nonIdempotentRetry` is `NonIdempotentRetry.ALLOW`. The first such failure throws the terminal error for that failure (`FetchRetrierHttpError`, `FetchRetrierAbortError`, or `FetchRetrierNetworkError`) and does not wait. An in-flight external abort is unchanged.
+- **Single-use body** – Before another attempt, `init.body` must be reusable: a `string`, `Blob`, `FormData`, `URLSearchParams`, `ArrayBuffer`, binary view, or no body. A `ReadableStream` or any other body throws `FetchRetrierBodyNotReusableError` and does not wait. The body is not buffered. The last attempt, a non-retriable status, and a method that is not retried still throw that failure's terminal error.
 - **Timeout** – If a request exceeds `timeoutMs`, that attempt is aborted and retried with full jitter until `retries` is exhausted. Timeout is per-attempt and does not cancel later attempts. The final failure is `FetchRetrierAbortError`.
 - **External abort (in-flight)** – If `signal` is aborted during an attempt, the in-flight request is aborted. On the last attempt, the failure is `FetchRetrierAbortError`. If retries remain, backoff is skipped and the next attempt sees the still-aborted signal and throws `FetchRetrierAlreadyAbortedError` (no further request is made).
 - **Abort during backoff** – If `signal` aborts while waiting on full jitter or `Retry-After`, the wait ends immediately and `FetchRetrierAlreadyAbortedError` is thrown (no further request is made).
@@ -80,12 +83,13 @@ const data = await response.json();
 ### POST with JSON body (`init`)
 
 ```typescript
-import { fetchRetrier } from 'fetch-retrier';
+import { fetchRetrier, NonIdempotentRetry } from 'fetch-retrier';
 
 const response = await fetchRetrier('https://api.example.com/items', {
   retries: 3,
   timeoutMs: 5000,
   baseBackoffMs: 1000,
+  nonIdempotentRetry: NonIdempotentRetry.ALLOW,
   init: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -97,7 +101,7 @@ const response = await fetchRetrier('https://api.example.com/items', {
 const item = await response.json();
 ```
 
-The same `init` (including `body`) is applied on every retry attempt. Per-attempt `signal` and timeout are managed internally.
+POST and PATCH are not retried unless `nonIdempotentRetry` is `NonIdempotentRetry.ALLOW`. When another attempt is sent, the same `init` (including `body`) is used. A `ReadableStream` body is not resent. Per-attempt `signal` and timeout are managed internally.
 
 ### Custom retry logic
 
@@ -131,6 +135,7 @@ Errors created by `fetchRetrier` extend `FetchRetrierError`. The base class is a
 Catch it for any library failure, or a subclass for a specific case. Construct a subclass.
 An exception that is neither an abort nor a network `TypeError` is rethrown as-is.
 `FetchRetrierInvalidOptionsError` does not extend `TypeError`.
+`FetchRetrierBodyNotReusableError` is thrown when another attempt would send a body that cannot be read again, such as a `ReadableStream`.
 
 On a non-OK response that is not retried (or after retries are exhausted), `FetchRetrierHttpError`
 includes both `status` and the already-read `body`:
@@ -208,16 +213,18 @@ try {
 | `baseBackoffMs` | `number` | Yes | Base delay in milliseconds for full jitter when `Retry-After` is absent or invalid (also used for abort/network retries). Exponential span is `baseBackoffMs * 2^attempt`, randomized. Must be a finite integer `>= 0` (`0` skips backoff delay when falling back). |
 | `maxBackoffMs` | `number` | No | Optional ceiling in milliseconds applied to the full-jitter result (`Math.min(jitter, maxBackoffMs)`). Does not clip a valid `Retry-After`. Must be a finite integer `>= 0` when set (`0` skips jitter wait). Omitted means no extra clip. |
 | `maxRetryAfterMs` | `number` | No | Optional ceiling in milliseconds applied to a finite `Retry-After` delay (`Math.min(delay, maxRetryAfterMs)`). Does not change full jitter. A non-finite delta-seconds value still falls back to jitter. Must be a finite integer `>= 0` when set (`0` skips the `Retry-After` wait). Omitted means a finite `Retry-After` is not clipped. |
-| `init` | `FetchInitOptions` | No | `fetch` options forwarded to every attempt: `method`, `body`, `credentials`, `redirect`, `mode`, `cache`, etc. `signal` is reserved for internal timeout and cancellation. |
+| `init` | `FetchInitOptions` | No | `fetch` options forwarded on each attempt that is sent: `method`, `body`, `credentials`, `redirect`, `mode`, `cache`, etc. `signal` is reserved for internal timeout and cancellation. |
 | `headers` | `Record<string, string>` | No | Headers sent on every attempt. Overrides `init.headers` when both are set. |
 | `signal` | `AbortSignal` | No | External abort signal. If already aborted before an attempt, `FetchRetrierAlreadyAbortedError` is thrown. If aborted during an attempt, the in-flight request is aborted: the last attempt fails with `FetchRetrierAbortError`; remaining attempts fail with `FetchRetrierAlreadyAbortedError` without waiting out backoff. If aborted during a full-jitter or `Retry-After` wait, the wait ends immediately and `FetchRetrierAlreadyAbortedError` is thrown. Distinct from `timeoutMs`, which retries remaining attempts and then throws `FetchRetrierAbortError`. |
 | `shouldRetry` | `(response: Response, body: string) => boolean` | No | Called after `response.text()` when `response.ok` is false. Return `true` to retry. Default: `defaultShouldRetry` (statuses in `DEFAULT_RETRYABLE_HTTP_STATUSES`: 408, 425, 429, 500, 502, 503, 504). |
+| `nonIdempotentRetry` | `NonIdempotentRetry` | No | `NonIdempotentRetry.DENY` (default) retries only idempotent methods: GET, HEAD, OPTIONS, PUT, DELETE, and TRACE. An omitted method is GET. `NonIdempotentRetry.ALLOW` also retries POST, PATCH, and other non-idempotent methods after a retriable HTTP status, a per-attempt timeout, or a network error. DENY throws the terminal error for that failure on the first attempt and does not wait. |
 
 ### Exported helpers
 
 | Export | Description |
 |--------|-------------|
 | `defaultShouldRetry` | Default `shouldRetry` predicate; compose with custom logic. |
+| `NonIdempotentRetry` | `DENY` (default) or `ALLOW`. `ALLOW` opts in to retrying non-idempotent methods. |
 | `DEFAULT_RETRYABLE_HTTP_STATUSES` | Readonly list of HTTP status codes retried by default. |
 | `parseRetryAfterMs` | Parses a `Retry-After` header (delta-seconds or HTTP-date) into a delay in milliseconds. Pass `ParseRetryAfterOptions` (`{ nowMs }`) to inject the current time. Overflowing delta-seconds are unparsable. |
 | `ParseRetryAfterOptions` | Options for `parseRetryAfterMs`. `nowMs` is the current time in milliseconds and defaults to `Date.now()` when omitted. |
