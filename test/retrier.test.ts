@@ -9,6 +9,7 @@ import {
   FetchRetrierInvalidOptionsError,
   FetchRetrierNetworkError,
   FetchRetrierUnreachableError,
+  NonIdempotentRetry,
   parseRetryAfterMs,
   RequestOptions,
 } from '../src';
@@ -124,6 +125,192 @@ describe('fetchRetrier', () => {
 
     expect(res).toBe(successRes);
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'TRACE'])(
+    'should retry idempotent method %s on 429',
+    async (method) => {
+      const successRes = { ok: true, status: 200, text: () => Promise.resolve('') } as unknown as Response;
+      const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+      globalThis.fetch = jest
+        .fn()
+        .mockResolvedValueOnce(retryRes)
+        .mockResolvedValueOnce(successRes);
+
+      const res = await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        init: { method },
+      });
+
+      expect(res).toBe(successRes);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['POST', 'post', 'PATCH', 'CONNECT', 'SEARCH'])(
+    'should not retry non-idempotent method %s on 429',
+    async (method) => {
+      const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+      globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+      let caught: unknown;
+      try {
+        await fetchRetrier('https://example.com', {
+          ...baseOptions,
+          init: { method, body: '{"n":1}' },
+        });
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(FetchRetrierHttpError);
+      expect((caught as FetchRetrierHttpError).status).toBe(429);
+      expect((caught as FetchRetrierHttpError).body).toBe('rate limited');
+      expect((caught as FetchRetrierHttpError).message).toBe('HTTP 429');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('should not wait before failing POST on 429', async () => {
+    jest.useFakeTimers();
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    const promise = fetchRetrier('https://example.com', {
+      ...baseOptions,
+      baseBackoffMs: 60000,
+      init: { method: 'POST' },
+    });
+    const assertion = expect(promise).rejects.toBeInstanceOf(FetchRetrierHttpError);
+    await jest.advanceTimersByTimeAsync(0);
+    await assertion;
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should retry POST on 429 when non-idempotent retry is allowed', async () => {
+    const successRes = { ok: true, status: 200, text: () => Promise.resolve('') } as unknown as Response;
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(retryRes)
+      .mockResolvedValueOnce(successRes);
+
+    const res = await fetchRetrier('https://example.com', {
+      ...baseOptions,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: '{"n":1}' },
+    });
+
+    expect(res).toBe(successRes);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('should throw a non-retriable HTTP error for POST 400', async () => {
+    const badRes = { ok: false, status: 400, text: () => Promise.resolve('bad request') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(badRes);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        init: { method: 'POST' },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierHttpError);
+    expect((caught as FetchRetrierHttpError).message).toBe('Non-retriable HTTP error: 400');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not retry POST on timeout', async () => {
+    const abortError = new Error('The operation was aborted');
+    abortError.name = 'AbortError';
+    globalThis.fetch = jest.fn().mockRejectedValue(abortError);
+
+    await expect(fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      init: { method: 'POST' },
+    })).rejects.toThrow(FetchRetrierAbortError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should retry POST on timeout when non-idempotent retry is allowed', async () => {
+    const abortError = new Error('The operation was aborted');
+    abortError.name = 'AbortError';
+    globalThis.fetch = jest.fn().mockRejectedValue(abortError);
+
+    await expect(fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST' },
+    })).rejects.toThrow(FetchRetrierAbortError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('should not retry POST on a network error', async () => {
+    const cause = new TypeError('fetch failed');
+    globalThis.fetch = jest.fn().mockRejectedValue(cause);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        retries: 2,
+        init: { method: 'POST' },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierNetworkError);
+    expect((caught as FetchRetrierNetworkError).cause).toBe(cause);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should retry POST on a network error when non-idempotent retry is allowed', async () => {
+    const cause = new TypeError('fetch failed');
+    globalThis.fetch = jest.fn().mockRejectedValue(cause);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        retries: 2,
+        nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+        init: { method: 'POST' },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierNetworkError);
+    expect((caught as FetchRetrierNetworkError).cause).toBe(cause);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('should throw FetchRetrierAlreadyAbortedError when POST is aborted in flight with retries remaining', async () => {
+    globalThis.fetch = jest.fn(hangingFetchUntilAbort);
+    const controller = new AbortController();
+
+    const promise = fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      baseBackoffMs: 0,
+      init: { method: 'POST' },
+      signal: controller.signal,
+    });
+    const attemptSignal = lastFetchSignal();
+
+    controller.abort();
+
+    await expect(promise).rejects.toBeInstanceOf(FetchRetrierAlreadyAbortedError);
+    expect(attemptSignal?.aborted).toBe(true);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should retry on default retriable status codes', async () => {

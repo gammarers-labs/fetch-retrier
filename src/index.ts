@@ -18,7 +18,7 @@ export {
   DEFAULT_RETRYABLE_HTTP_STATUSES,
   defaultShouldRetry,
 } from './default-should-retry';
-export { fetchRetrier } from './fetch-retrier';
+export { fetchRetrier, NonIdempotentRetry } from './fetch-retrier';
 export type { FetchInitOptions, RequestOptions } from './fetch-retrier';
 export { parseRetryAfterMs } from './parse-retry-after';
 export type { ParseRetryAfterOptions } from './parse-retry-after';

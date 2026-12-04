@@ -3,6 +3,22 @@
  */
 
 /**
+ * Whether a non-idempotent method may be sent again after a retriable failure.
+ *
+ * {@link NonIdempotentRetry.DENY} is the default. {@link NonIdempotentRetry.ALLOW} also resends
+ * POST, PATCH, and any other non-idempotent method.
+ */
+export const NonIdempotentRetry = Object.freeze({
+  DENY: 'deny',
+  ALLOW: 'allow',
+} as const);
+
+/**
+ * One of {@link NonIdempotentRetry}.
+ */
+export type NonIdempotentRetry = (typeof NonIdempotentRetry)[keyof typeof NonIdempotentRetry];
+
+/**
  * `fetch` options forwarded to every attempt, excluding `signal`.
  *
  * Use for `method`, `body`, `credentials`, `redirect`, `mode`, `cache`, and other
@@ -29,7 +45,7 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   /**
    * Additional {@link FetchInitOptions} merged into each `fetch` call (e.g. POST `method` and JSON `body`).
-   * The same `init` is reused across retries.
+   * The same `init` is reused when another attempt is sent.
    */
   init?: FetchInitOptions;
   /**
@@ -82,4 +98,12 @@ export interface RequestOptions {
    * @returns `true` to schedule another attempt (until `retries` is exhausted)
    */
   shouldRetry?: (response: Response, body: string) => boolean;
+  /**
+   * Whether to resend a non-idempotent method after a retriable HTTP status, a per-attempt timeout,
+   * or a network error.
+   * Default: {@link NonIdempotentRetry.DENY}. Idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE,
+   * TRACE; an omitted method is GET) retry either way. DENY throws the terminal error for that
+   * failure on the first attempt and does not wait. ALLOW keeps those retries.
+   */
+  nonIdempotentRetry?: NonIdempotentRetry;
 }
