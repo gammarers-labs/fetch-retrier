@@ -3,10 +3,12 @@ import { resolveRetryDelayMs } from './core/backoff/retry-after';
 import {
   FetchRetrierAbortError,
   FetchRetrierAlreadyAbortedError,
+  FetchRetrierBodyNotReusableError,
   FetchRetrierHttpError,
   FetchRetrierNetworkError,
   FetchRetrierUnreachableError,
 } from './core/errors';
+import { isReusableBody } from './core/http/reusable-body';
 import { timedFetch } from './core/http/timed-fetch';
 import { NonIdempotentRetry, type RequestOptions } from './core/options';
 import { defaultShouldRetry } from './core/policy/default-should-retry';
@@ -28,9 +30,10 @@ export { NonIdempotentRetry, type FetchInitOptions, type RequestOptions } from '
  * {@link RequestOptions.signal} aborts. Optional {@link RequestOptions.maxBackoffMs} clips the
  * jitter result, not a valid `Retry-After`. Optional {@link RequestOptions.maxRetryAfterMs} clips
  * a finite `Retry-After` delay and does not change jitter. The same {@link FetchInitOptions}
- * (including `body`) is reused when another attempt is sent. Idempotent methods are retried by
- * default. Other methods are retried only when {@link RequestOptions.nonIdempotentRetry} is
- * {@link NonIdempotentRetry.ALLOW}; otherwise the first retriable failure throws the terminal
+ * (including `body`) is reused when another attempt is sent. A body that cannot be read again
+ * throws {@link FetchRetrierBodyNotReusableError} instead of retrying. Idempotent methods are
+ * retried by default. Other methods are retried only when {@link RequestOptions.nonIdempotentRetry}
+ * is {@link NonIdempotentRetry.ALLOW}; otherwise the first retriable failure throws the terminal
  * error for that failure.
  *
  * @param url - Request URL passed to `fetch`
@@ -52,6 +55,8 @@ export { NonIdempotentRetry, type FetchInitOptions, type RequestOptions } from '
  * @throws {FetchRetrierAbortError} On per-attempt timeout after the last attempt, or external abort
  *   on the last attempt. A per-attempt timeout on a non-idempotent method throws this on the first
  *   attempt unless non-idempotent retry is allowed
+ * @throws {FetchRetrierBodyNotReusableError} When another attempt would be sent but `init.body`
+ *   cannot be read again, such as a `ReadableStream`. The body is not buffered
  * @throws {FetchRetrierUnreachableError} If the retry loop exits without returning (internal bug)
  */
 export const fetchRetrier = async (url: string, options: RequestOptions): Promise<Response> => {
@@ -72,6 +77,14 @@ export const fetchRetrier = async (url: string, options: RequestOptions): Promis
 
   // Non-idempotent methods are not sent again unless the caller opts in.
   const methodBlocksRetry = !allowsMethodRetry(init?.method, nonIdempotentRetry);
+
+  // A stream or other single-use body fails on the second fetch, so retry stops before the wait.
+  const ensureReusableBody = (): void => {
+    if (isReusableBody(init?.body)) {
+      return;
+    }
+    throw new FetchRetrierBodyNotReusableError();
+  };
 
   for (let attempt = 1; attempt <= retries; attempt++) {
     if (externalSignal?.aborted) {
@@ -101,6 +114,8 @@ export const fetchRetrier = async (url: string, options: RequestOptions): Promis
         throw new FetchRetrierHttpError(`HTTP ${res.status}`, res.status, text);
       }
 
+      ensureReusableBody();
+
       await wait(
         resolveRetryDelayMs(res, baseBackoffMs, attempt, maxBackoffMs, maxRetryAfterMs),
         externalSignal,
@@ -113,6 +128,9 @@ export const fetchRetrier = async (url: string, options: RequestOptions): Promis
         if (isLastAttempt(attempt, retries) || (timedOut && methodBlocksRetry)) {
           throw err instanceof FetchRetrierAbortError ? err : new FetchRetrierAbortError();
         }
+        if (timedOut) {
+          ensureReusableBody();
+        }
         await wait(fullJitter(baseBackoffMs, attempt, maxBackoffMs), externalSignal);
         continue;
       }
@@ -121,6 +139,7 @@ export const fetchRetrier = async (url: string, options: RequestOptions): Promis
         if (isLastAttempt(attempt, retries) || methodBlocksRetry) {
           throw new FetchRetrierNetworkError('Network error', err);
         }
+        ensureReusableBody();
         await wait(fullJitter(baseBackoffMs, attempt, maxBackoffMs), externalSignal);
         continue;
       }

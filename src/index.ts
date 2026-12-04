@@ -8,6 +8,7 @@
 export {
   FetchRetrierAbortError,
   FetchRetrierAlreadyAbortedError,
+  FetchRetrierBodyNotReusableError,
   FetchRetrierError,
   FetchRetrierHttpError,
   FetchRetrierInvalidOptionsError,

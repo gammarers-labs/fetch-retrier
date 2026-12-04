@@ -98,6 +98,25 @@ export class FetchRetrierNetworkError extends FetchRetrierError {
 }
 
 /**
+ * Error thrown when another attempt would send `init.body`, but that body cannot be read again.
+ *
+ * `string`, `Blob`, `FormData`, `URLSearchParams`, `ArrayBuffer`, a binary view, and an omitted or
+ * null body can be sent again. A `ReadableStream` or any other body cannot. The body is not
+ * buffered. The last attempt, and a method that is not retried, still throw the terminal error
+ * for that failure.
+ */
+export class FetchRetrierBodyNotReusableError extends FetchRetrierError {
+  override readonly name: string = 'FetchRetrierBodyNotReusableError';
+  /**
+   * @param message - Human-readable reason (default: `'Request body cannot be reused for retry'`)
+   */
+  constructor(message = 'Request body cannot be reused for retry') {
+    super(message);
+    Object.setPrototypeOf(this, FetchRetrierBodyNotReusableError.prototype);
+  }
+}
+
+/**
  * Error thrown when {@link RequestOptions} contains invalid numeric values.
  *
  * Extends {@link FetchRetrierError}, not {@link TypeError}, so it is not treated as a network

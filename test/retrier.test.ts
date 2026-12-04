@@ -4,6 +4,7 @@ import {
   fetchRetrier,
   FetchRetrierAbortError,
   FetchRetrierAlreadyAbortedError,
+  FetchRetrierBodyNotReusableError,
   FetchRetrierError,
   FetchRetrierHttpError,
   FetchRetrierInvalidOptionsError,
@@ -204,6 +205,195 @@ describe('fetchRetrier', () => {
 
     expect(res).toBe(successRes);
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('should not retry a readable stream body on 429', async () => {
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+        init: { method: 'POST', body: new ReadableStream() },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect((caught as FetchRetrierBodyNotReusableError).message).toBe('Request body cannot be reused for retry');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not wait before failing a readable stream body on 429', async () => {
+    jest.useFakeTimers();
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    const promise = fetchRetrier('https://example.com', {
+      ...baseOptions,
+      baseBackoffMs: 60000,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new ReadableStream() },
+    });
+    const assertion = expect(promise).rejects.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    await jest.advanceTimersByTimeAsync(0);
+    await assertion;
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not retry a readable stream body on an idempotent method', async () => {
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    await expect(fetchRetrier('https://example.com', {
+      ...baseOptions,
+      init: { body: new ReadableStream() },
+    })).rejects.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not retry a readable stream body on timeout', async () => {
+    const abortError = new Error('The operation was aborted');
+    abortError.name = 'AbortError';
+    globalThis.fetch = jest.fn().mockRejectedValue(abortError);
+
+    await expect(fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new ReadableStream() },
+    })).rejects.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not retry a readable stream body on a network error', async () => {
+    globalThis.fetch = jest.fn().mockRejectedValue(new TypeError('fetch failed'));
+
+    await expect(fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new ReadableStream() },
+    })).rejects.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should throw the HTTP error on the last attempt when the body is a readable stream', async () => {
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        retries: 1,
+        nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+        init: { method: 'POST', body: new ReadableStream() },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierHttpError);
+    expect(caught).not.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect((caught as FetchRetrierHttpError).message).toBe('HTTP 429');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should throw the HTTP error when the method blocks retry and the body is a readable stream', async () => {
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(retryRes);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        init: { method: 'POST', body: new ReadableStream() },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierHttpError);
+    expect(caught).not.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect((caught as FetchRetrierHttpError).message).toBe('HTTP 429');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should throw a non-retriable HTTP error for a readable stream body on 400', async () => {
+    const badRes = { ok: false, status: 400, text: () => Promise.resolve('bad request') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(badRes);
+
+    let caught: unknown;
+    try {
+      await fetchRetrier('https://example.com', {
+        ...baseOptions,
+        nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+        init: { method: 'POST', body: new ReadableStream() },
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(FetchRetrierHttpError);
+    expect(caught).not.toBeInstanceOf(FetchRetrierBodyNotReusableError);
+    expect((caught as FetchRetrierHttpError).message).toBe('Non-retriable HTTP error: 400');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should return the response when a readable stream body succeeds', async () => {
+    const mockRes = { ok: true, status: 200, text: () => Promise.resolve('') } as unknown as Response;
+    globalThis.fetch = jest.fn().mockResolvedValue(mockRes);
+
+    const res = await fetchRetrier('https://example.com', {
+      ...baseOptions,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new ReadableStream() },
+    });
+
+    expect(res).toBe(mockRes);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should retry a Uint8Array body on 429 when non-idempotent retry is allowed', async () => {
+    const successRes = { ok: true, status: 200, text: () => Promise.resolve('') } as unknown as Response;
+    const retryRes = { ok: false, status: 429, text: () => Promise.resolve('rate limited') } as unknown as Response;
+    globalThis.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(retryRes)
+      .mockResolvedValueOnce(successRes);
+
+    const res = await fetchRetrier('https://example.com', {
+      ...baseOptions,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new Uint8Array([1, 2]) },
+    });
+
+    expect(res).toBe(successRes);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('should throw FetchRetrierAlreadyAbortedError when a readable stream body is aborted in flight', async () => {
+    globalThis.fetch = jest.fn(hangingFetchUntilAbort);
+    const controller = new AbortController();
+
+    const promise = fetchRetrier('https://example.com', {
+      ...baseOptions,
+      retries: 2,
+      baseBackoffMs: 0,
+      nonIdempotentRetry: NonIdempotentRetry.ALLOW,
+      init: { method: 'POST', body: new ReadableStream() },
+      signal: controller.signal,
+    });
+
+    controller.abort();
+
+    await expect(promise).rejects.toBeInstanceOf(FetchRetrierAlreadyAbortedError);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should throw a non-retriable HTTP error for POST 400', async () => {
@@ -1179,6 +1369,7 @@ describe('FetchRetrierError', () => {
   it.each([
     ['FetchRetrierAbortError', new FetchRetrierAbortError()],
     ['FetchRetrierAlreadyAbortedError', new FetchRetrierAlreadyAbortedError()],
+    ['FetchRetrierBodyNotReusableError', new FetchRetrierBodyNotReusableError()],
     ['FetchRetrierHttpError', new FetchRetrierHttpError('HTTP 500', 500, '')],
     ['FetchRetrierNetworkError', new FetchRetrierNetworkError()],
     ['FetchRetrierInvalidOptionsError', new FetchRetrierInvalidOptionsError('retries must be an integer >= 1')],
@@ -1194,5 +1385,9 @@ describe('FetchRetrierError', () => {
 
   it('InvalidOptionsError is not a TypeError', () => {
     expect(new FetchRetrierInvalidOptionsError('retries must be an integer >= 1')).not.toBeInstanceOf(TypeError);
+  });
+
+  it('BodyNotReusableError is not a TypeError', () => {
+    expect(new FetchRetrierBodyNotReusableError()).not.toBeInstanceOf(TypeError);
   });
 });
