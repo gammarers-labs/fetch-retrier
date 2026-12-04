@@ -50,6 +50,15 @@
     "ts-node": "^10.9.2",
     "typescript": "6.0.x"
   },
+  "keywords": [
+    "backoff",
+    "fetch",
+    "http",
+    "jitter",
+    "retry",
+    "retry-after",
+    "timeout"
+  ],
   "engines": {
     "node": ">= 20.0.0"
   },
